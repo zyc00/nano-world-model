@@ -4,6 +4,7 @@ sys.path.append(os.path.split(sys.path[0])[0])
 
 from latent_codecs import get_model_latent_channels, get_model_latent_size
 from .nanowm import NanoWM_models
+from .nanowm_regressor import NanoWMRegressor_models
 
 from torch.optim.lr_scheduler import LambdaLR
 
@@ -38,6 +39,19 @@ def get_models(args):
         raise ValueError(f"{args.model.arch} Model Not Supported!")
 
     action_dim = args.dataset.spec.action_dim * args.dataset.frame_interval
+
+    if 'Regression' in args.model.arch or 'MIP' in args.model.arch:
+        # Direct latent-space regression / MIP backbone (no diffusion noise schedule).
+        return NanoWMRegressor_models[args.model.arch](
+            input_size=get_model_latent_size(args),
+            in_channels=get_model_latent_channels(args),
+            num_frames=args.model.num_frames,
+            use_action=args.model.use_action,
+            action_dim=action_dim,
+            action_injection_type=args.model.action_injection.type,
+            causal=args.model.causal,
+        )
+
     return NanoWM_models[args.model.arch](
         input_size=get_model_latent_size(args),
         in_channels=get_model_latent_channels(args),

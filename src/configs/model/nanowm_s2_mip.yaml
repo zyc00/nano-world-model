@@ -1,0 +1,15 @@
+arch: NanoWM-S/2-MIP
+name: NanoWM-S-2-MIP
+num_frames: 4
+n_context_frames: 1
+scheduling_mode: "mip"
+num_sampling_steps: 2  # two forward passes at inference
+use_action: true
+action_injection:
+  type: additive
+causal: true
+image_size: 256
+latent_size: 32
+latent_channels: 4
+extras: 1
+num_classes: 1000

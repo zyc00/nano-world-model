@@ -1,0 +1,11 @@
+defaults:
+  - default
+
+# 1 GPU × bs=8, 4 epoch of 53.6K train slices ≈ 26.7K steps,
+# trim to 15K for parity with the diffusion wall run.
+training:
+  max_steps: 15000
+  batch_size: 8
+
+diffusion:
+  mode: regression  # skip diffusion code paths; train MSE on latents

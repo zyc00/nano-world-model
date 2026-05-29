@@ -1,0 +1,17 @@
+arch: NanoWM-S/2-Regression
+name: NanoWM-S-2-Regression
+num_frames: 4
+n_context_frames: 1
+# Regression is one-shot: scheduling_mode and num_sampling_steps are unused
+# but kept for config-shape compatibility with the rest of the pipeline.
+scheduling_mode: "regression"
+num_sampling_steps: 1
+use_action: true
+action_injection:
+  type: additive
+causal: true
+image_size: 256
+latent_size: 32
+latent_channels: 4
+extras: 1
+num_classes: 1000

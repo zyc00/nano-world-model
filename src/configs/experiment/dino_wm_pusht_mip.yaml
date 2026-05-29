@@ -1,0 +1,13 @@
+defaults:
+  - default
+
+# Single-GPU 4090; 15k steps for head-to-head vs pusht_regression.
+training:
+  max_steps: 15000
+  batch_size: 8
+
+diffusion:
+  mode: regression_mip   # two-step MIP training; skips diffusion code paths
+  # Anchor for the second supervision step. Default 0.5 matches the
+  # "much-ado-about-noising" demo. Lower = more noise injection at step 1.
+  mip_t_two_step: 0.5
