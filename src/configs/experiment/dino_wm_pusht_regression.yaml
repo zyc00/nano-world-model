@@ -1,0 +1,11 @@
+defaults:
+  - default
+
+# Single-GPU 4090; 15k steps for parity with wall_regression.
+# (Diffusion main run is 100k @ 8 GPU; this is a much shorter probe.)
+training:
+  max_steps: 15000
+  batch_size: 8
+
+diffusion:
+  mode: regression

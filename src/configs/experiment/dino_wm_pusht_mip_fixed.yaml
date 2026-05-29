@@ -1,0 +1,13 @@
+defaults:
+  - default
+
+# Fixed MIP config matching the paper's default OptimizationConfig.t_two_step=0.9.
+# Step-0 input is literal zeros (changed in code from learnable mask token),
+# and t is fed raw to t_embedder (no 1000× scaling). 15k steps on a single 4090.
+training:
+  max_steps: 15000
+  batch_size: 8
+
+diffusion:
+  mode: regression_mip
+  mip_t_two_step: 0.9

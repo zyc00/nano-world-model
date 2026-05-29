@@ -35,6 +35,8 @@ def _seed_worker(worker_id: int) -> None:
 
 from callbacks import CUDACallback, LatentMetricsLogger, MetricsLogger
 from latent_codecs import build_latent_codec, resolve_latent_codec_config
+import torch.nn.functional as F
+
 from models import get_models
 from wm_datasets import create_train_val_datasets
 from diffusion import create_diffusion, sample_training_timesteps
@@ -221,24 +223,50 @@ class NanoWMTrainingModule(LightningModule):
             model_kwargs["action"] = action
 
         diffusion_mode = self.args.experiment.diffusion.mode
-        if diffusion_mode == "diffusion_forcing":
-            t_shape = (x.shape[0], x.shape[1])
-        elif diffusion_mode == "full_seq_diffusion":
-            t_shape = (x.shape[0],)
+        if diffusion_mode == "regression":
+            # Direct latent regression: one forward, MSE on future-frame positions.
+            n_ctx = self.args.model.n_context_frames
+            pred = self.model(x, n_context=n_ctx, action=action)
+            loss = F.mse_loss(pred[:, n_ctx:], x[:, n_ctx:])
+        elif diffusion_mode == "regression_mip":
+            # Two-step MIP: same network called twice with different (input, t),
+            # both supervised to regress the clean future latents.
+            n_ctx = self.args.model.n_context_frames
+            tts = float(self.args.experiment.diffusion.mip_t_two_step)
+            B = x.shape[0]
+            # Step 0: future positions zeroed out (act_0 in the reference), t=0
+            z_step0 = self.model.make_step0_input(x, n_context=n_ctx)
+            t_zero = torch.zeros(B, device=self.device)
+            pred_0 = self.model(z_step0, t=t_zero, action=action)
+            # Step 1: future positions = clean_future + (1 - tts) * noise, t=tts
+            noise = torch.randn_like(x[:, n_ctx:])
+            z_step1 = x.clone()
+            z_step1[:, n_ctx:] = x[:, n_ctx:] + (1.0 - tts) * noise
+            t_full = torch.full((B,), tts, device=self.device)
+            pred_1 = self.model(z_step1, t=t_full, action=action)
+            # Weighted MSE (matches mip_loss in much-ado-about-noising)
+            loss0 = F.mse_loss(pred_0[:, n_ctx:], x[:, n_ctx:]) / (tts ** 2)
+            loss1 = F.mse_loss(pred_1[:, n_ctx:], x[:, n_ctx:]) / ((1.0 - tts) ** 2)
+            loss = loss0 + loss1
         else:
-            raise ValueError(f"Unknown diffusion_mode: {diffusion_mode}. Must be 'full_seq_diffusion' or 'diffusion_forcing'")
+            if diffusion_mode == "diffusion_forcing":
+                t_shape = (x.shape[0], x.shape[1])
+            elif diffusion_mode == "full_seq_diffusion":
+                t_shape = (x.shape[0],)
+            else:
+                raise ValueError(f"Unknown diffusion_mode: {diffusion_mode}. Must be 'full_seq_diffusion', 'diffusion_forcing', 'regression', or 'regression_mip'")
 
-        t = sample_training_timesteps(
-            t_shape,
-            self.diffusion.num_timesteps,
-            strategy=self.args.experiment.diffusion.timestep_sampling,
-            logit_normal_mean=self.args.experiment.diffusion.logit_normal_mean,
-            logit_normal_std=self.args.experiment.diffusion.logit_normal_std,
-            device=self.device,
-        )
+            t = sample_training_timesteps(
+                t_shape,
+                self.diffusion.num_timesteps,
+                strategy=self.args.experiment.diffusion.timestep_sampling,
+                logit_normal_mean=self.args.experiment.diffusion.logit_normal_mean,
+                logit_normal_std=self.args.experiment.diffusion.logit_normal_std,
+                device=self.device,
+            )
 
-        loss_dict = self.diffusion.training_losses(self.model, x, t, model_kwargs)
-        loss = loss_dict["loss"].mean()
+            loss_dict = self.diffusion.training_losses(self.model, x, t, model_kwargs)
+            loss = loss_dict["loss"].mean()
 
         if self.global_step < self.args.experiment.training.gradient_clip_start_step:
             gradient_norm = clip_grad_norm_(self.model.parameters(), self.args.experiment.training.gradient_clip_norm, clip_grad=False)
@@ -279,18 +307,35 @@ class NanoWMTrainingModule(LightningModule):
                 model_kwargs["action"] = action
 
             diffusion_mode = self.args.experiment.diffusion.mode
-            t_shape = (x.shape[0], x.shape[1]) if diffusion_mode == "diffusion_forcing" else (x.shape[0],)
-            t = sample_training_timesteps(
-                t_shape,
-                self.diffusion.num_timesteps,
-                strategy=self.args.experiment.diffusion.timestep_sampling,
-                logit_normal_mean=self.args.experiment.diffusion.logit_normal_mean,
-                logit_normal_std=self.args.experiment.diffusion.logit_normal_std,
-                device=self.device,
-            )
+            if diffusion_mode == "regression":
+                n_ctx = self.args.model.n_context_frames
+                pred = self.model(x, n_context=n_ctx, action=action)
+                loss = F.mse_loss(pred[:, n_ctx:], x[:, n_ctx:])
+            elif diffusion_mode == "regression_mip":
+                n_ctx = self.args.model.n_context_frames
+                tts = float(self.args.experiment.diffusion.mip_t_two_step)
+                B = x.shape[0]
+                z_step0 = self.model.make_step0_input(x, n_context=n_ctx)
+                pred_0 = self.model(z_step0, t=torch.zeros(B, device=self.device), action=action)
+                noise = torch.randn_like(x[:, n_ctx:])
+                z_step1 = x.clone()
+                z_step1[:, n_ctx:] = x[:, n_ctx:] + (1.0 - tts) * noise
+                pred_1 = self.model(z_step1, t=torch.full((B,), tts, device=self.device), action=action)
+                loss = F.mse_loss(pred_0[:, n_ctx:], x[:, n_ctx:]) / (tts ** 2) \
+                     + F.mse_loss(pred_1[:, n_ctx:], x[:, n_ctx:]) / ((1.0 - tts) ** 2)
+            else:
+                t_shape = (x.shape[0], x.shape[1]) if diffusion_mode == "diffusion_forcing" else (x.shape[0],)
+                t = sample_training_timesteps(
+                    t_shape,
+                    self.diffusion.num_timesteps,
+                    strategy=self.args.experiment.diffusion.timestep_sampling,
+                    logit_normal_mean=self.args.experiment.diffusion.logit_normal_mean,
+                    logit_normal_std=self.args.experiment.diffusion.logit_normal_std,
+                    device=self.device,
+                )
 
-            loss_dict = self.diffusion.training_losses(self.model, x, t, model_kwargs)
-            loss = loss_dict["loss"].mean()
+                loss_dict = self.diffusion.training_losses(self.model, x, t, model_kwargs)
+                loss = loss_dict["loss"].mean()
 
             self.log("val_loss", loss, on_step=False, on_epoch=True, prog_bar=True, logger=True, sync_dist=True, batch_size=x.shape[0])
 
@@ -334,19 +379,40 @@ class NanoWMTrainingModule(LightningModule):
 
         eval_model = self.model
 
-        z_sample = dfot_sample(
-            diffusion=self.diffusion,
-            model=eval_model,
-            shape=z.shape,
-            context=z[:, :n_context],
-            n_context_frames=n_context,
-            scheduling_mode=scheduling_mode,
-            num_sampling_steps=num_sampling_steps,
-            model_kwargs=model_kwargs,
-            device=self.device,
-            progress=False,
-            history_stabilization_level=self.args.experiment.diffusion.history_stabilization_level,
-        )
+        if self.args.experiment.diffusion.mode == "regression":
+            # One-shot regression: ground-truth context, mask tokens for the rest.
+            action_arg = model_kwargs.get("action", None)
+            z_sample = eval_model(z, n_context=n_context, action=action_arg)
+            # Splice context back in so eval frames < n_context exactly match GT
+            # (downstream metrics already ignore those, but this keeps videos clean).
+            z_sample = torch.cat([z[:, :n_context], z_sample[:, n_context:]], dim=1)
+        elif self.args.experiment.diffusion.mode == "regression_mip":
+            # Two-step MIP rollout: pred_0 from mask tokens, then refine using
+            # pred_0 as the noisy input. No noise added at inference time
+            # (matches the MIP sampler in much-ado-about-noising).
+            action_arg = model_kwargs.get("action", None)
+            tts = float(self.args.experiment.diffusion.mip_t_two_step)
+            B = z.shape[0]
+            z_step0 = eval_model.make_step0_input(z, n_context=n_context)
+            pred_0 = eval_model(z_step0, t=torch.zeros(B, device=self.device), action=action_arg)
+            z_step1 = z.clone()
+            z_step1[:, n_context:] = pred_0[:, n_context:]
+            pred_1 = eval_model(z_step1, t=torch.full((B,), tts, device=self.device), action=action_arg)
+            z_sample = torch.cat([z[:, :n_context], pred_1[:, n_context:]], dim=1)
+        else:
+            z_sample = dfot_sample(
+                diffusion=self.diffusion,
+                model=eval_model,
+                shape=z.shape,
+                context=z[:, :n_context],
+                n_context_frames=n_context,
+                scheduling_mode=scheduling_mode,
+                num_sampling_steps=num_sampling_steps,
+                model_kwargs=model_kwargs,
+                device=self.device,
+                progress=False,
+                history_stabilization_level=self.args.experiment.diffusion.history_stabilization_level,
+            )
 
         return {
             "samples": z_sample,
@@ -835,7 +901,7 @@ class TrainExperiment(BaseExperiment):
             val_check_interval=val_check_interval,
             check_val_every_n_epoch=None,
             accumulate_grad_batches=args.experiment.training.gradient_accumulation,
-            precision="bf16-mixed" if args.experiment.infra.mixed_precision else "32",
+            precision="bf16" if args.experiment.infra.mixed_precision else "32",
             num_sanity_val_steps=0,
         )
 
@@ -876,7 +942,7 @@ class TrainExperiment(BaseExperiment):
             enable_checkpointing=False,  # No checkpointing during evaluation
             logger=loggers,
             callbacks=callbacks_list,
-            precision="bf16-mixed" if args.experiment.infra.mixed_precision else "32",
+            precision="bf16" if args.experiment.infra.mixed_precision else "32",
             num_sanity_val_steps=0,
         )
 
